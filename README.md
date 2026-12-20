@@ -1,2 +1,23 @@
 # Zero_G_Payload
 This repository is for Zero G Payload code
+
+## Telemetry timing
+
+Telemetry is sampled on a fixed time grid (default 10 Hz, `SAMPLE_RATE_HZ` in
+`Program_Files/run_zero_g_experiment_unit.py`) by a dedicated sampler thread in
+`Program_Files/PeriodicSampler.py`. Each sample is scheduled at
+`start + n * period`, so timing errors never accumulate, and samples land on
+wall-clock multiples of the period (e.g. `.0`, `.1`, `.2` s at 10 Hz).
+
+- Video recording, the record switch and file rollovers run on the main thread
+  and no longer delay samples.
+- Telemetry rows are written by a background thread and flushed to the SD card
+  every `TELEMETRY_FLUSH_INTERVAL_SEC`.
+- The last column, `Elapsed Time [sec]`, is monotonic time since sampling
+  started. If a sample ever overruns, the next slot is skipped rather than
+  shifting the grid, so a missed sample shows as a 0.2 s step in this column.
+- Sampler timing statistics (missed slots, failed reads, wake-up lateness) are
+  printed every `SAMPLER_STATS_PRINT_INTERVAL_SEC` and written to the action log
+  when the unit stops.
+
+Off-device tests for the sampler: `python3 -m unittest discover -s Tests -v`

@@ -10,6 +10,9 @@ VERBOSE_MODE = False
 
 MAX_RECORD_DURATION_IN_SEC = 60 #300
 VIDEO_EXT = ".mp4"
+VIDEO_FRAME_RATE = 30
+VIDEO_BITRATE = 15000000 # 15 Mbps; the Pi H.264 encoder tops out around 25 Mbps
+LENS_POSITION = 15 # Manual focus at the closest lens position (to the camera)
 NUM_SEC_IN_HR = 60 * 60
 NUM_SEC_IN_MIN = 60
 
@@ -22,7 +25,8 @@ class VideoHandler():
 		self.recording_in_progress = False
 		self.video_filename = ""
 		#self.max_record_duration_reached = False
-		self.picamera_started = False
+		self.picamera_started = False  # Picamera2 object created and configured
+		self.camera_running = False    # Camera streaming frames
 		self.record_start_time = None
 		self.current_time = None
 		self.record_time_remaining = MAX_RECORD_DURATION_IN_SEC
@@ -102,24 +106,12 @@ class VideoHandler():
 		return
 
 
-	def __convertTimeStructToSecs(self, t_struct):
-		if (VERBOSE_MODE):
-			print(" ~ Converting Time Struct to Seconds ...")
-		
-		#time_in_sec = t_struct.tm_hour * NUM_SEC_IN_HR + t_struct.tm_min * NUM_SEC_IN_MIN + t_struct.tm_sec
-		time_in_sec = t_struct.hour * NUM_SEC_IN_HR + t_struct.minute * NUM_SEC_IN_MIN + t_struct.second
-		
-		return time_in_sec
-
-
 	def __subtract(self, t1_struct, t0_struct):
 		if (VERBOSE_MODE):
 			print(" ~ Computing time structure difference in seconds ...")
 
-		t1_in_sec = self.__convertTimeStructToSecs(t1_struct)
-		t0_in_sec = self.__convertTimeStructToSecs(t0_struct)
-
-		delta_in_sec = t1_in_sec - t0_in_sec
+		# datetime subtraction also works across midnight
+		delta_in_sec = (t1_struct - t0_struct).total_seconds()
 
 		#print(" ~ Delta in Sec is: " + str(delta_in_sec))
 
@@ -130,18 +122,13 @@ class VideoHandler():
 		if (VERBOSE_MODE):
 			print(" ~ Computing Record Time Remaining ...")
 
-		if (self.picamera_started):
+		if (self.recording_in_progress):
 			recording_duration_in_sec = self.__subtract(self.current_time, self.record_start_time)
 			
 			if (recording_duration_in_sec >= MAX_RECORD_DURATION_IN_SEC):
 				print(" ~ Maximum Set Recording Time Encountered. Starting new video ...")
-				# First stop recording
-				self.stopRecording()
-				
-				#time.sleep(10)
-
-				# Then start a new recording with a new filename			
-				self.startRecording(self.current_time)
+				# Switch to a new file without stopping the camera, which keeps the gap between files short
+				self.__rolloverRecording(self.current_time)
 			else:
 				# Compute the time remaining
 				self.record_time_remaining = MAX_RECORD_DURATION_IN_SEC - recording_duration_in_sec
@@ -162,6 +149,31 @@ class VideoHandler():
 		return self.record_time_remaining 
 
 
+	def __rolloverRecording(self, time):
+		if (VERBOSE_MODE):
+			print(" ~ Rolling Over to a New Video File ...")
+
+		# Finish the current file
+		self.picam2.stop_encoder()
+
+		# Start the next file from the same running camera
+		self.current_time = time
+		self.record_start_time = self.current_time
+		self.record_time_remaining = MAX_RECORD_DURATION_IN_SEC
+		self.__constructVideoFilename()
+		self.__startEncoder()
+
+		return
+
+
+	def __startEncoder(self):
+		# A new encoder starts each file on a key frame
+		encoder = H264Encoder(bitrate=VIDEO_BITRATE)
+		video_output = FfmpegOutput(self.video_filename)
+		self.picam2.start_encoder(encoder, video_output)
+		return
+
+
 	def __startCamera(self):
 		if (VERBOSE_MODE):
 			print(" ~ Starting Camera ...")
@@ -175,23 +187,14 @@ class VideoHandler():
 
 			#self.picam2.start_preview(Preview.QTGL)
 
-			# Set camera to manual focus at the closest lens position (to the camera)
-			self.picam2.set_controls({"AfMode": 0, "LensPosition" : 15})
-			
-			# Set the desired framerate
-			self.picam2.set_controls({"FrameRate": 30})
+			# Set camera to manual focus and the desired framerate
+			self.picam2.set_controls({"AfMode": 0, "LensPosition": LENS_POSITION, "FrameRate": VIDEO_FRAME_RATE})
 
-		self.picam2.start()
-		encoder = H264Encoder(bitrate=100000000)
-
-		video_output = FfmpegOutput(self.video_filename)
-
-		#time.sleep(5)
-
-		# Close the preview window
-		#self.picam2.stop_preview()
-
-		self.picam2.start_recording(encoder, output=video_output)
+		# Same order as Picamera2.start_recording(): encoder first, then the camera
+		self.__startEncoder()
+		if not(self.camera_running):
+			self.picam2.start()
+			self.camera_running = True
 	
 		return
 
@@ -200,15 +203,12 @@ class VideoHandler():
 		if (VERBOSE_MODE):
 			print(" ~ Stopping Camera ...")
 		
-		if (self.picamera_started):
+		if (self.camera_running):
+			# Stops the camera and the encoder, which finalizes the video file
+			self.camera_running = False
 			self.picam2.stop_recording()
-			self.picam2.stop()
 			
 			if (VERBOSE_MODE):
 				print(" ~ Recording Finished ...")
 		
-		# The else statement below is optional code:
-		#else:
-		#	print(" ~ Camera has not been started yet.  Ignoring Stop cmd.")
-
 		return
