@@ -5,15 +5,19 @@ from os.path import join
 import board
 import busio
 import time
-import datetime
+from datetime import datetime
+import signal
+import struct
 
 import adafruit_bno055
 #import adafruit_ds1307
-from adafruit_bme280 import basic as adafruit_bme280
+# The "advanced" driver is a superset of "basic" and adds standby_period, needed for continuous (normal) mode
+from adafruit_bme280 import advanced as adafruit_bme280
 import adafruit_ads1x15.ads1115 as ADS
 from adafruit_ads1x15.analog_in import AnalogIn
 
 import logging
+import math
 import sys
 
 import threading
@@ -23,6 +27,7 @@ from FileIO import *
 from VideoHandler import *
 from LcdHandler import *
 from JsonFileIO import *
+from PeriodicSampler import PeriodicSampler, BufferedLineWriter
 
 RED_LED_PIN = 22
 GREEN_LED_PIN = 23
@@ -49,7 +54,25 @@ STANDBY_STATE_SW_VALUE = LOW_VALUE
 INIT_MODE = 0
 STANDBY_MODE = 1
 RECORD_MODE = 2
-MAX_NUMBER_ATTEMPTS = 20
+
+# Fixed-rate telemetry sampling
+SAMPLE_RATE_HZ = 10.0                 # Telemetry samples per second, on a fixed time grid
+MODE_UPDATE_RATE_HZ = 10.0            # How often the record switch and video rollover are checked
+MAX_SAMPLE_ATTEMPTS = 3               # Sensor read retries within one sample slot
+TELEMETRY_FLUSH_INTERVAL_SEC = 1.0    # Telemetry is flushed to the SD card this often (max data lost on power cut)
+SAMPLER_STATS_PRINT_INTERVAL_SEC = 60 # How often sampler timing statistics are printed
+SAMPLER_USE_REALTIME_PRIORITY = True  # Best effort; requires root, which the systemd service has
+PYTHON_THREAD_SWITCH_INTERVAL_SEC = 0.001 # Python default is 0.005; shorter lets the sampler thread take over sooner when another thread is busy
+USE_BNO055_BURST_READ = True          # Read all BNO055 outputs in one I2C transaction (set False to use the driver properties)
+BME280_SEA_LEVEL_PRESSURE_HPA = 1013.25
+
+# BNO055 register block 0x08 (ACC_DATA_X_LSB) through 0x35 (CALIB_STAT), read in one transaction
+BNO055_BURST_START_REGISTER = 0x08
+BNO055_BURST_STRUCT = struct.Struct("<3h3h3h3h4h3h3hbB") # accel, mag, gyro, euler, quaternion (w,x,y,z), linear accel, gravity, temp, calib status
+BNO055_ACCEL_SCALE = 1.0 / 100.0                # m/s^2 per LSB
+BNO055_MAG_SCALE = 1.0 / 16.0                   # uT per LSB
+BNO055_GYRO_SCALE = 0.001090830782496456        # rad/s per LSB (1/900)
+BNO055_QUAT_SCALE = 1.0 / (1 << 14)             # unitless per LSB
 
 VERBOSE_MODE = False
 DISPLAY_WARNINGS = False
@@ -59,11 +82,33 @@ IS_AUX_SENSOR_UNIT = 0
 IS_EXP_AND_AUX_SUPERSET_UNIT = 1
 USE_LCD = False #True # False since using handheld units
 
-TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Temp [deg C],Humidity [%],Pressure [hPa],Altitude [m],Quaternion Quality [unitless], Quaternion_i [unitless],Quaternion_j [unitless],Quaternion_k [unitless],Quaternion_w [unitless],Gyro Quality [unitless],Gyro_x [rad/sec],Gyro_y [rad/sec] ,Gyro_z [rad/sec], Accelerometer Quality [unitless],Accel_x [rad/sec^2],Accel_y [rad/sec^2], Accel_z [rad/sec^2],G_x [rad/sec^2],G_y [rad/sec^2],G_z [rad/sec^2],Magnetometer Quality [unitless],M_x [Teslas],M_y [Teslas],M_z [Teslas]"
+TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Temp [deg C],Humidity [%],Pressure [hPa],Altitude [m],Quaternion Quality [unitless], Quaternion_i [unitless],Quaternion_j [unitless],Quaternion_k [unitless],Quaternion_w [unitless],Gyro Quality [unitless],Gyro_x [rad/sec],Gyro_y [rad/sec] ,Gyro_z [rad/sec], Accelerometer Quality [unitless],Accel_x [rad/sec^2],Accel_y [rad/sec^2], Accel_z [rad/sec^2],G_x [rad/sec^2],G_y [rad/sec^2],G_z [rad/sec^2],Magnetometer Quality [unitless],M_x [Teslas],M_y [Teslas],M_z [Teslas],Elapsed Time [sec]"
 ACTION_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Action"
 BATTERY_TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Battery Voltage [V],Battery Level [%]"
 
-#RECORD_TELEMETRY_DELTA_T_IN_SEC = 0.5
+
+
+def formatDate(dt, delimeter="_"):
+	return "%d%c%d%c%d" % (dt.year, delimeter, dt.month, delimeter, dt.day)
+
+
+def formatTime(dt, delimeter="_", include_ms_field=True):
+	if (include_ms_field):
+		# Round the microseconds to hundredths of a second (0 to 99)
+		hundredths = round(dt.microsecond / 10000)
+		if (hundredths == 100):
+			hundredths = 99
+		return "%d%c%02d%c%02d.%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second, hundredths)
+	return "%d%c%02d%c%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second)
+
+
+def joinValues(values):
+	return ",".join([str(v) for v in values])
+
+
+class ZeroGStopRequested(KeyboardInterrupt):
+	# Raised from the SIGTERM handler (e.g. "systemctl stop") so the unit shuts down cleanly
+	pass
 
 
 class ZeroGUnit():
@@ -83,6 +128,11 @@ class ZeroGUnit():
 		self.bno055_cal_file_dir = "/home/zerog/Zero_G_Payload/Sensor_Calibration_Data"
 		self.bno055_cal_filename = "BNO055_Calibration_File.json"
 		self.VH = VideoHandler(self.video_output_dir)
+
+		self.current_mode = None
+		self.sampler = None
+		self.tlm_writer = None
+		self.bno055_burst_buffer = bytearray(BNO055_BURST_STRUCT.size)
 		if (VERBOSE_MODE):					
 			self.VH.print()
 
@@ -125,6 +175,8 @@ class ZeroGUnit():
 
 		self.__initializeSystem()
 		self.__loadBno055CalData()
+		if (USE_BNO055_BURST_READ):
+			self.__printBno055ReadComparison()
 		self.__turnExperimentLightOff()
 
 		# Get the current date & Time
@@ -388,7 +440,60 @@ class ZeroGUnit():
 		if (1):
 			print(" ~ Data file name is: " + str(data_file_name))
 
+		# Telemetry lines are written by a background thread so SD card writes never delay a sample
+		self.tlm_writer = BufferedLineWriter(os.path.join(self.data_output_dir, data_file_name), TELEMETRY_FLUSH_INTERVAL_SEC)
+		self.tlm_writer.start()
+
+		# Sensors are sampled on their own thread at a fixed rate, independent of the mode loop and video
+		self.sampler = PeriodicSampler(1.0 / SAMPLE_RATE_HZ, self.__sampleTelemetry, name="TelemetrySampler", use_realtime_priority=SAMPLER_USE_REALTIME_PRIORITY)
+		self.sampler.start()
+		self.next_stats_print_time = time.monotonic() + SAMPLER_STATS_PRINT_INTERVAL_SEC
+
+		print(" ~ Sampling telemetry at %.1f Hz" % SAMPLE_RATE_HZ)
+
 		return data_file_name
+
+
+	def __stopDataRecording(self):
+		if (VERBOSE_MODE):
+			print(" ~ Stopping Data Recording ...")
+
+		summary = None
+		if (self.sampler is not None):
+			self.sampler.stop()
+			summary = "Telemetry sampler stopped: " + self.sampler.formatStats()
+			self.sampler = None
+
+		if (self.tlm_writer is not None):
+			self.tlm_writer.stop()
+			self.tlm_writer = None
+
+		return summary
+
+
+	def __checkBackgroundThreads(self):
+		# Errors in the sampler or writer threads are re-raised here so the main error handling sees them
+		if ((self.sampler is not None) and (self.sampler.error is not None)):
+			raise RuntimeError("Telemetry sampler thread failed: %r" % (self.sampler.error,))
+		if ((self.tlm_writer is not None) and (self.tlm_writer.error is not None)):
+			raise RuntimeError("Telemetry writer thread failed: %r" % (self.tlm_writer.error,))
+		if ((self.sampler is not None) and not (self.sampler.is_alive())):
+			raise RuntimeError("Telemetry sampler thread stopped unexpectedly")
+		if ((self.tlm_writer is not None) and not (self.tlm_writer.is_alive())):
+			raise RuntimeError("Telemetry writer thread stopped unexpectedly")
+		return
+
+
+	def __printSamplerStatsPeriodically(self):
+		if ((self.sampler is None) or (time.monotonic() < self.next_stats_print_time)):
+			return
+		self.next_stats_print_time += SAMPLER_STATS_PRINT_INTERVAL_SEC
+
+		stats = self.sampler.getStats(reset=True)
+		print(" ~ Telemetry (last %d s): %s" % (SAMPLER_STATS_PRINT_INTERVAL_SEC, self.sampler.formatStats(stats)))
+		if ((stats["failed_count"] > 0) and (stats["last_exception"] is not None)):
+			print("   Last sensor read error: %r" % (stats["last_exception"],))
+		return
 
 
 	def __generateBatteryTelemetryFileName(self):
@@ -506,7 +611,7 @@ class ZeroGUnit():
 		#print(" -> In __getVideoRecordInputState, rec_control_input_pin_enabled is: " + str(self.rec_control_input_pin_enabled))
 
 		if (self.rec_control_input_pin_enabled):
-			sw_state = self.__getVideoRecordInputState()
+			sw_state = GPIO.input(REC_CONTROL_INPUT_PIN)
 		else:
 			sw_state = self.__getVideoRecordSwitchState()
 
@@ -541,13 +646,24 @@ class ZeroGUnit():
 		if (VERBOSE_MODE):
 			print(" ~ Stopping Unit & Cleaning up ...")
 
-		# Log to the action file that the system encountered an error
-		current_time = self.__getFormattedRtcTime(":")
-		self.__logAction(current_time, "Stopping unit and cleaning up")
+		# Stop sampling first so the telemetry file is flushed and closed
+		sampler_summary = self.__stopDataRecording()
 
-		# Stop recording, if recording
+		# Log to the action file that the unit is stopping
+		if (hasattr(self, "current_date")):
+			current_time = self.__getFormattedRtcTime(":")
+			if (sampler_summary is not None):
+				print(" ~ " + sampler_summary)
+				self.__logAction(current_time, sampler_summary.replace(",", ";"))
+			self.__logAction(current_time, "Stopping unit and cleaning up")
+
+		# Stop recording, if recording (this also finalizes the video file)
 		if (self.current_mode == RECORD_MODE):
-			self.VH.stopRecording
+			try:
+				self.VH.stopRecording()
+			except Exception as e:
+				# On "systemctl stop", ffmpeg also gets SIGTERM and may already have closed the file
+				print(" ~ WARNING: Exception while stopping video recording: %r" % (e,))
 		
 		# Close all files
 		self.TlmFileIo.closeFile()
@@ -595,31 +711,31 @@ class ZeroGUnit():
 		# Then automatically transition into Standby mode
 		self.__transitionToStandbyMode()
 
+		# Telemetry is sampled by the background sampler thread at SAMPLE_RATE_HZ.
+		# This loop only handles the record switch, video rollover and the LCD,
+		# so slow work here (like starting the camera) no longer delays samples.
+		mode_period_sec = 1.0 / MODE_UPDATE_RATE_HZ
+		next_iteration_time = time.monotonic()
 		while (1):
-			if (1):			
-				self.__performModeIteration()
-				# Record data with the smallest delta time supported				
-				#time.sleep(RECORD_TELEMETRY_DELTA_T_IN_SEC)
+			self.__checkBackgroundThreads()
+			self.__performModeIteration()
+			self.__printSamplerStatsPeriodically()
+
+			next_iteration_time += mode_period_sec
+			delay = next_iteration_time - time.monotonic()
+			if (delay > 0):
+				time.sleep(delay)
 			else:
-				# This does not work reliably since camera uses threading
-				self.__call_repeatedly_with_delta_time(RECORD_TELEMETRY_DELTA_T_IN_SEC, self.__performModeIteration)
+				# Fell behind (e.g. while starting the camera); restart the schedule from now
+				next_iteration_time = time.monotonic()
 		
 		return
-
-
-	def __call_repeatedly_with_delta_time(self, interval, function_to_call):
-		def infinite_loop():
-			threading.Timer(interval, infinite_loop).start()
-			function_to_call()
-		infinite_loop()
 
 
 
 	def __performModeIteration(self):
 		if (VERBOSE_MODE):
 			print(" ~ Performing Mode Iteration ...")
-
-		self.__performSensorTelemetryIteration()
 
 		# Update the Video Handler
 		# Really only needs to be updated when in record mode
@@ -667,60 +783,100 @@ class ZeroGUnit():
 		return
 
 
-	def __performSensorTelemetryIteration(self):
+	def __sampleTelemetry(self, sample_index, elapsed_sec):
+		# Called by the PeriodicSampler thread once per sample slot.
+		# Timestamp first, so it reflects when the sample was taken.
+		sample_time = datetime.now()
 
-		for iteration in range(MAX_NUMBER_ATTEMPTS):
-			if (VERBOSE_MODE):
-				print(" ~ Get Sensor Telemetry iteration is: " + str(iteration))
-
-			# Get Sensor Telemetry
-			exec_status, sensor_tlm_str = self.__getSensorTelemetry()
-			
-			if (exec_status == 0):
-				# Write sensor telemetry to file
-				self.TlmFileIo.writeStrToFile(sensor_tlm_str)
+		for attempt in range(MAX_SAMPLE_ATTEMPTS):
+			try:
+				bme280_values = self.__readBme280()
+				bno055_values = self.__readBno055()
 				break
-			
-			if (iteration == MAX_NUMBER_ATTEMPTS-1):
-				print(" ~ WARNING: No good Sensor TLM in MAX Iterations ...")
+			except Exception:
+				if (attempt == MAX_SAMPLE_ATTEMPTS - 1):
+					if (DISPLAY_WARNINGS):
+						print(" ~ WARNING: No good Sensor TLM in %d attempts ..." % MAX_SAMPLE_ATTEMPTS)
+					raise # Counted as a failed read by the sampler
 
+		tlm_str = "%s,%s,%s,%s,%.3f" % (formatDate(sample_time, "-"), formatTime(sample_time, ":"), bme280_values, bno055_values, elapsed_sec)
 
-	def __getSensorTelemetry(self):
 		if (VERBOSE_MODE):
-			print(" ~ Getting Sensor Telemetry ...")
+			print("   tlm_str is: " + tlm_str)
 
-		date_tlm = self.__getFormattedRtcDate("-")
-		#date_tlm = date_tlm.replace("_", "-")
+		self.tlm_writer.writeLine(tlm_str)
+		return
 
-		time_tlm = self.__getFormattedRtcTime(":")
-		#time_tlm = time_tlm.replace("_", ":")
 
+	def __readBme280(self):
+		# Returns "temp,humidity,pressure,altitude".
+		# The BME280 runs in normal (continuous) mode, so these reads return the latest
+		# conversion immediately instead of triggering and waiting for a new one.
+		temperature = self.bme280.temperature
+		humidity = self.bme280.relative_humidity
+		pressure = self.bme280.pressure
+		# Same formula as the driver's altitude property, without reading the sensor again
+		altitude = 44330.0 * (1.0 - math.pow(pressure / BME280_SEA_LEVEL_PRESSURE_HPA, 0.1903))
+
+		return joinValues([round(temperature, 1), round(humidity, 1), round(pressure, 1), round(altitude, 1)])
+
+
+	def __readBno055(self):
+		# Returns "sys cal,quat(4),gyro cal,gyro(3),accel cal,accel(3),gravity(3),mag cal,mag(3)"
+		if (USE_BNO055_BURST_READ):
+			quat, gyro, accel, gravity, mag, cal_status = self.__readBno055Burst()
+		else:
+			quat, gyro, accel, gravity, mag, cal_status = self.__readBno055Properties()
+
+		values = [cal_status[SENSOR_CAL_INDEX]]
+		values += [round(x, 6) for x in quat]
+		values += [cal_status[GYRO_CAL_INDEX]]
+		values += [round(x, 6) for x in gyro]
+		values += [cal_status[ACCEL_CAL_INDEX]]
+		values += [round(x, 6) for x in accel]
+		values += [round(x, 6) for x in gravity]
+		values += [cal_status[MAG_CAL_INDEX]]
+		values += [round(x, 3) for x in mag]
+
+		return joinValues(values)
+
+
+	def __readBno055Burst(self):
+		# One 46 byte I2C read of registers 0x08-0x35 instead of ~12 separate transactions
+		# (the driver re-reads the mode register before every property). All values also
+		# come from the same sensor update, so they are consistent with each other.
+		buf = self.bno055_burst_buffer
+		with self.bno055.i2c_device as i2c:
+			i2c.write_then_readinto(bytes([BNO055_BURST_START_REGISTER]), buf)
+
+		raw = BNO055_BURST_STRUCT.unpack(buf)
+		accel = tuple(v * BNO055_ACCEL_SCALE for v in raw[0:3])
+		mag = tuple(v * BNO055_MAG_SCALE for v in raw[3:6])
+		gyro = tuple(v * BNO055_GYRO_SCALE for v in raw[6:9])
+		# raw[9:12] is euler, raw[16:19] is linear acceleration (not logged)
+		quat = tuple(v * BNO055_QUAT_SCALE for v in raw[12:16])
+		gravity = tuple(v * BNO055_ACCEL_SCALE for v in raw[19:22])
+		calib = raw[23]
+		cal_status = ((calib >> 6) & 0x03, (calib >> 4) & 0x03, (calib >> 2) & 0x03, calib & 0x03)
+
+		return quat, gyro, accel, gravity, mag, cal_status
+
+
+	def __readBno055Properties(self):
+		return (self.bno055.quaternion, self.bno055.gyro, self.bno055.acceleration,
+			self.bno055.gravity, self.bno055.magnetic, self.bno055.calibration_status)
+
+
+	def __printBno055ReadComparison(self):
+		# One-time startup check: print a burst read next to a driver read so they can be compared by eye
 		try:
-			self.__getBme280Telemetry()
-			self.__getBno055Telemetry()
+			print(" ~ BNO055 burst read:  " + joinValues(self.__readBno055Burst()))
+			print(" ~ BNO055 driver read: " + joinValues(self.__readBno055Properties()))
+		except Exception as e:
+			print(" ~ WARNING: BNO055 read comparison failed: %r" % (e,))
+		return
 
-			tlm_mixed_list = [date_tlm, time_tlm, self.bme280_temp_tlm, self.bme280_rh_tlm, self.bme280_pres_tlm, self.bme280_alt_tlm, self.bno055_cal_status[SENSOR_CAL_INDEX], self.bno055_quat_tlm, self.bno055_cal_status[GYRO_CAL_INDEX], self.bno055_gyro_tlm, self.bno055_cal_status[ACCEL_CAL_INDEX], self.bno055_accel_tlm, self.bno055_g_tlm, self.bno055_cal_status[MAG_CAL_INDEX], self.bno055_mag_tlm]
 
-			tlm_str_list = [str(element) for element in tlm_mixed_list]
-			tlm_concatenated_str = ",".join(tlm_str_list)
-
-			# Eliminate parentheses and any other un-needed characters
-			tlm_concatenated_str = tlm_concatenated_str.replace("(", "")
-			tlm_concatenated_str = tlm_concatenated_str.replace(")", "")
-			tlm_concatenated_str = tlm_concatenated_str.replace(" ", "")
-	    
-			if (VERBOSE_MODE):
-				print("   tlm_concatenated_str is: " + tlm_concatenated_str)
-
-		except:
-			if (DISPLAY_WARNINGS):
-				print(" ~ WARNING: Encountered Exception in __getSensorTelemetry ...")
-			return (1, "")
-		
-		else: 
-			return (0, tlm_concatenated_str)
-
-	
 	def __startI2cDevices(self):
 		if (VERBOSE_MODE):
 			print(" ~ Starting I2C Devices ...")
@@ -730,6 +886,18 @@ class ZeroGUnit():
 		self.bme280 = adafruit_bme280.Adafruit_BME280_I2C(self.i2c) # Addr 0x77
 		self.ads1113 = ADS.ADS1115(self.i2c, address=ADC_ADDRESS, gain=ADC_GAIN)
 		self.bno055 = adafruit_bno055.BNO055_I2C(self.i2c)
+
+		# Run the BME280 continuously. In the default (forced) mode every property read
+		# triggers a new conversion and waits for it (~40 ms with 16x pressure oversampling),
+		# and the old code did that 4 times per sample. With 0.5 ms standby a new
+		# conversion completes about every 40 ms, so each 10 Hz sample gets fresh data.
+		self.bme280.sea_level_pressure = BME280_SEA_LEVEL_PRESSURE_HPA
+		self.bme280.mode = adafruit_bme280.MODE_NORMAL
+		self.bme280.standby_period = adafruit_bme280.STANDBY_TC_0_5
+		time.sleep(0.1) # Let the first continuous conversion complete
+
+		# The BNO055 driver already sets normal power mode and NDOF fusion mode, so this
+		# no longer needs to be repeated for every sample.
 		return
 
 
@@ -763,68 +931,31 @@ class ZeroGUnit():
 		if (VERBOSE_MODE):
 			print(" ~ Getting Formatted RTC Time ...")
 
-		#if (0):
-		#	# When interfacing with the RTC directly
-		#	current_time = self.rtc.datetime
-		#	formatted_time = ("%d%c%02d%c%02d" % (current_time.tm_hour, delimeter, current_time.tm_min, delimeter, current_time.tm_sec))
-		#else:
-		# When using the Raspberry Pi time set by the RTC
-		current_time = datetime.now()
-		if (include_ms_field):
-			# Then round the microseconds to the desired number of sig figs. This results in a number that is between 0 and 100, and really only want 0 to 99
-			rounded_microsecond = round(current_time.microsecond/10000)
-			if (rounded_microsecond == 100):
-				rounded_microsecond = 99
-
-			formatted_time = current_time.strftime("%d%c%02d%c%02d.%02d" % (current_time.hour, delimeter, current_time.minute, delimeter, current_time.second, rounded_microsecond))
-		else:
-			formatted_time = current_time.strftime("%d%c%02d%c%02d" % (current_time.hour, delimeter, current_time.minute, delimeter, current_time.second))
-
-		return formatted_time
+		# The Raspberry Pi time is set from the RTC at boot
+		return formatTime(datetime.now(), delimeter, include_ms_field)
 
 
 	def __getFormattedRtcDate(self, delimeter="_"):
 		if (VERBOSE_MODE):
 			print(" ~ Getting Formatted RTC Date ...")
-		#if (0):
-		#	# When interfacing with the RTC directly
-		#	current_time = self.rtc.datetime
-		#	formatted_date = ("%d%c%d%c%d" % (current_time.tm_year, delimeter, current_time.tm_mon, delimeter, current_time.tm_mday))
-		#else:
-		# When using the Raspberry Pi time set by the RTC
-		current_time = datetime.now()
-		formatted_date = ("%d%c%d%c%d" % (current_time.year, delimeter, current_time.month, delimeter, current_time.day))
-		
-		return formatted_date
+
+		# The Raspberry Pi time is set from the RTC at boot
+		return formatDate(datetime.now(), delimeter)
 
 
 	def __getFormattedRtcDateAndTime(self):
 		if (VERBOSE_MODE):
 			print(" ~ Getting Formatted Current RTC Date and Time ...")
 
-		delimeter = "_"
-		include_ms_field = False
-		formatted_date = self.__getFormattedRtcDate(delimeter, include_ms_field)
-		formatted_time = self.__getFormattedRtcTime()
+		now = datetime.now()
+		formatted_date = formatDate(now, "_")
+		formatted_time = formatTime(now, "_", False)
 		formatted_date_time = formatted_date + "__" + formatted_time
 		
 		if (VERBOSE_MODE):
 			print(" ~ Formatted Current Date Time is: " + str(formatted_date_time)) 
 
 		return formatted_date_time
-
-
-	def __getBme280Telemetry(self):
-		if (VERBOSE_MODE):
-			print(" ~ Getting BME280 Telemetry ...")
-		self.bme280.sea_level_pressure = 1013.25
-
-		self.bme280_temp_tlm = round(self.bme280.temperature, 1)
-		self.bme280_rh_tlm   = round(self.bme280.relative_humidity, 1)
-		self.bme280_pres_tlm = round(self.bme280.pressure, 1)
-		self.bme280_alt_tlm  = round(self.bme280.altitude, 1)
-
-		return
 
 
 	def __getBatteryTelemetry(self):
@@ -840,25 +971,17 @@ class ZeroGUnit():
 		return chan0.voltage
 
 
-	def __getBno055Telemetry(self):
-		if (VERBOSE_MODE):
-			print(" ~ Getting BNO055 Telemetry ...")
-		self.bno055.set_normal_mode()
-
-		self.bno055_mode_tlm = self.bno055.mode
-		self.bno055_quat_tlm = tuple(round(x, 6) for x in self.bno055.quaternion)
-		self.bno055_cal_status = self.bno055.calibration_status
-		self.bno055_accel_tlm = tuple(round(x, 6) for x in self.bno055.acceleration)
-		self.bno055_mag_tlm = tuple(round(x, 3) for x in self.bno055.magnetic)
-		self.bno055_g_tlm = tuple(round(x, 6) for x in self.bno055.gravity)
-		self.bno055_gyro_tlm = tuple(round(x, 6) for x in self.bno055.gyro)
-		self.bno055_linear_accel_tlm = tuple(round(x, 6) for x in self.bno055.linear_acceleration)
-
-		return
+def handleStopSignal(signum, frame):
+	# "systemctl stop" sends SIGTERM. Turning it into an exception lets the unit
+	# flush telemetry and finalize the video file instead of being killed mid-write.
+	raise ZeroGStopRequested()
 
 
 # The Run Zero G Payload Experiment Program starts here --> X
 print(" ~ Running Zero G Payload Experiment Unit ...\n")
+
+signal.signal(signal.SIGTERM, handleStopSignal)
+sys.setswitchinterval(PYTHON_THREAD_SWITCH_INTERVAL_SEC)
 
 zgu = ZeroGUnit(True)
 
@@ -866,7 +989,8 @@ try:
 	zgu.startUnit()
 
 except KeyboardInterrupt:
-	print(" ~ A keyboard Interrupt was encountered, so exiting and cleaning up... ")
+	# Also covers ZeroGStopRequested (SIGTERM from "systemctl stop")
+	print(" ~ A keyboard Interrupt or stop request was encountered, so exiting and cleaning up... ")
 	zgu.stopUnit()
 
 except:
