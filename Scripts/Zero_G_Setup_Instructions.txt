@@ -17,6 +17,7 @@ By Eric Tapio
 3) Enable Scripts to be run. To do this:
      a) cd ~/Zero_G_Payload/Scripts
 	chmod +x *.sh
+     (The scripts are stored as executable in git, so this is normally already done.)
 
 4) Pip install dependencies if it is a new install
      a) ~/Zero_G_Payload/Scripts/pip_install_zero_g_payload_dependencies.sh
@@ -116,6 +117,9 @@ WantedBy=multi-user.target
 15) Test the desktop shortcuts one at at time starting at the top
 
 16) Configure the Payload code as needed, such as IS_EXP_UNIT
+     The Update Payload SW shortcut saves these edits before updating and puts them back
+     afterwards. If an edit clashes with the new version, it says so and keeps the edit
+     saved (see it with: cd ~/Zero_G_Payload && git stash show -p).
 
 17) Turn Wifi and Bluetooth off
 
