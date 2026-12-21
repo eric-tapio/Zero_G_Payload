@@ -15,6 +15,7 @@ import adafruit_bno055
 from adafruit_bme280 import advanced as adafruit_bme280
 import adafruit_ads1x15.ads1115 as ADS
 from adafruit_ads1x15.analog_in import AnalogIn
+from adafruit_ads1x15.ads1x15 import Mode as ADS_Mode
 
 import logging
 import math
@@ -25,7 +26,6 @@ import threading
 from FileIO import *
 #from FileHandler import *
 from VideoHandler import *
-from LcdHandler import *
 from JsonFileIO import *
 from PeriodicSampler import PeriodicSampler, BufferedLineWriter
 
@@ -47,8 +47,14 @@ LOW_VALUE = 0
 
 ADC_ADDRESS = 0x48
 ADC_GAIN = 2
+# Battery voltage is read on ADC channel A0. Library v2 names it ADS.P0; v3 removed that name, but the value is 0 in both.
+BATTERY_ADC_PIN = getattr(ADS, "P0", 0)
+# Battery voltage divider: Vout = BATTERY_DIVIDER_RATIO * Vin, where Vout is measured by the ADC.
+# With ADC_GAIN = 2 the ADC range is +/-2.048 V, so a 1/4 divider measures battery voltages up to about 8.19 V.
+BATTERY_DIVIDER_RATIO = 1.0 / 4.0
 
 RECORD_STATE_SW_VALUE = HIGH_VALUE
+SWITCH_DEBOUNCE_SEC = 0.2 # The record switch must hold a new position this long before the mode changes
 STANDBY_STATE_SW_VALUE = LOW_VALUE
 
 INIT_MODE = 0
@@ -77,19 +83,21 @@ BNO055_QUAT_SCALE = 1.0 / (1 << 14)             # unitless per LSB
 VERBOSE_MODE = False
 DISPLAY_WARNINGS = False
 
-IS_EXP_UNIT = 0
-IS_AUX_SENSOR_UNIT = 0
-IS_EXP_AND_AUX_SUPERSET_UNIT = 1
-USE_LCD = False #True # False since using handheld units
-
-TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Temp [deg C],Humidity [%],Pressure [hPa],Altitude [m],Quaternion Quality [unitless], Quaternion_i [unitless],Quaternion_j [unitless],Quaternion_k [unitless],Quaternion_w [unitless],Gyro Quality [unitless],Gyro_x [rad/sec],Gyro_y [rad/sec] ,Gyro_z [rad/sec], Accelerometer Quality [unitless],Accel_x [rad/sec^2],Accel_y [rad/sec^2], Accel_z [rad/sec^2],G_x [rad/sec^2],G_y [rad/sec^2],G_z [rad/sec^2],Magnetometer Quality [unitless],M_x [Teslas],M_y [Teslas],M_z [Teslas],Elapsed Time [sec]"
-ACTION_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Action"
-BATTERY_TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Battery Voltage [V],Battery Level [%]"
+# Column order must match __sampleTelemetry(). Units are those returned by the sensors:
+# BNO055 quaternion is saved in w, x, y, z order; accel and gravity in m/s^2; gyro in rad/s; magnetometer in microteslas
+TELEMETRY_FILE_HEADER = ("Date [yyyy-mm-dd],Time [HH:MM:SS.SS],Temp [deg C],Humidity [%],Pressure [hPa],Altitude [m],"
+	"Quaternion Quality [unitless],Quaternion_w [unitless],Quaternion_x [unitless],Quaternion_y [unitless],Quaternion_z [unitless],"
+	"Gyro Quality [unitless],Gyro_x [rad/sec],Gyro_y [rad/sec],Gyro_z [rad/sec],"
+	"Accelerometer Quality [unitless],Accel_x [m/sec^2],Accel_y [m/sec^2],Accel_z [m/sec^2],G_x [m/sec^2],G_y [m/sec^2],G_z [m/sec^2],"
+	"Magnetometer Quality [unitless],M_x [uT],M_y [uT],M_z [uT],"
+	"Elapsed Time [sec],Battery Voltage [V]")
+ACTION_FILE_HEADER = "Date [yyyy-mm-dd],Time [HH:MM:SS.SS],Action"
+BATTERY_TELEMETRY_FILE_HEADER = "Date [yyyy-mm-dd],Time [HH:MM:SS.SS],Battery Voltage [V],Battery Level [%]"
 
 
 
 def formatDate(dt, delimeter="_"):
-	return "%d%c%d%c%d" % (dt.year, delimeter, dt.month, delimeter, dt.day)
+	return "%04d%c%02d%c%02d" % (dt.year, delimeter, dt.month, delimeter, dt.day)
 
 
 def formatTime(dt, delimeter="_", include_ms_field=True):
@@ -98,8 +106,8 @@ def formatTime(dt, delimeter="_", include_ms_field=True):
 		hundredths = round(dt.microsecond / 10000)
 		if (hundredths == 100):
 			hundredths = 99
-		return "%d%c%02d%c%02d.%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second, hundredths)
-	return "%d%c%02d%c%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second)
+		return "%02d%c%02d%c%02d.%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second, hundredths)
+	return "%02d%c%02d%c%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second)
 
 
 def joinValues(values):
@@ -127,17 +135,16 @@ class ZeroGUnit():
 		self.video_output_dir = os.path.join(self.data_output_base_dir, "Video")
 		self.bno055_cal_file_dir = "/home/zerog/Zero_G_Payload/Sensor_Calibration_Data"
 		self.bno055_cal_filename = "BNO055_Calibration_File.json"
-		self.VH = VideoHandler(self.video_output_dir)
+		self.VH = VideoHandler(self.video_output_dir, self.__logVideoEvent)
 
 		self.current_mode = None
 		self.sampler = None
+		self.pending_switch_state = None # Record switch reading waiting to be confirmed (debounce)
+		self.pending_switch_since = None
 		self.tlm_writer = None
 		self.bno055_burst_buffer = bytearray(BNO055_BURST_STRUCT.size)
 		if (VERBOSE_MODE):					
 			self.VH.print()
-
-		if (USE_LCD):
-			self.LH = LcdHandler()
 
 		self.printUnitIdentity()
 
@@ -157,14 +164,7 @@ class ZeroGUnit():
 
 
 	def printUnitIdentity(self):
-		if (IS_EXP_UNIT):
-			print(" ~ Note: This unit is being run as an EXPERIMENT UNIT ...")
-		elif (IS_AUX_SENSOR_UNIT):
-			print(" ~ Note: This unit is being run as an AUXILIARY SENSOR UNIT ...")
-		elif (IS_EXP_AND_AUX_SUPERSET_UNIT):
-			print(" ~ Note: This unit is being run as an EXPERIMENT AND AUXILIARY SENSOR SUPERSET UNIT ...")
-		else:
-			print(" ~ Error: Invalid Unit Identity type encountered ...")
+		print(" ~ Note: This unit is being run as an Hand-held EXPERIMENT AND AUXILIARY SENSOR SUPERSET UNIT ...")
 		return
 
 
@@ -185,12 +185,11 @@ class ZeroGUnit():
 
 		#print(" ~ In __transitionToInitMode, self.current_date is: " + str(self.current_date))
 
-		# Start SPI devices
-		if (USE_LCD):
-			self.LH.startLcdDisplay()
-
 		# Create output directories
 		self.__createOutputDirs()
+
+		# Create the telemetry data file (data is only written to it in Record mode)
+		self.__initializeDataRecording()
 		
 		# Start Action Logging
 		self.__startActionLogging()
@@ -212,11 +211,17 @@ class ZeroGUnit():
 			print(" ~ Transitioning to Standby Mode ...")
 		self.current_mode = STANDBY_MODE
 
+		# Stop data recording: no telemetry is recorded outside of an experiment
+		sampler_summary = self.__stopDataRecording()
+
 		# Get the current RTC time
 		current_time = self.__getFormattedRtcTime(":")
 		#print(" ~ In __transitionToStandbyMode, current_time is: " + str(current_time))
 
 		# Log to the action file change in mode
+		if (sampler_summary is not None):
+			print(" ~ " + sampler_summary)
+			self.__logAction(current_time, sampler_summary.replace(",", ";"))
 		self.__logAction(current_time, "Transitioned to Standby Mode")
 
 		# Record the current battery telemetry
@@ -226,9 +231,6 @@ class ZeroGUnit():
 		self.__setLedState(GREEN_LED_PIN, HIGH_VALUE)
 		self.__setLedState(RED_LED_PIN, LOW_VALUE)
 		self.__turnExperimentLightOff()
-		
-		if (USE_LCD):
-			self.__updateLcdDisplay()
 
 		# Stop video recording
 		self.__stopVideoRecording()
@@ -241,6 +243,9 @@ class ZeroGUnit():
 			print(" ~ Transitioning to Record Mode ...")
 
 		self.current_mode = RECORD_MODE
+
+		# Start data recording first; the sampler runs on its own thread, so starting the camera below does not delay it
+		self.__startDataRecording()
 
 		# Get the current RTC time
 		current_time = self.__getFormattedRtcTime(":")
@@ -256,9 +261,6 @@ class ZeroGUnit():
 		self.__setLedState(GREEN_LED_PIN, LOW_VALUE)
 		self.__setLedState(RED_LED_PIN, HIGH_VALUE)
 
-		if (USE_LCD):
-			self.__updateLcdDisplay()
-		
 		self.__turnExperimentLightOn()
 
 		# Start video recording
@@ -332,8 +334,7 @@ class ZeroGUnit():
 		if (VERBOSE_MODE):
 			print(" ~ Enabling Rec Input Source ...")
 
-		# For Aux unit, will not want to do this:
-		if (IS_EXP_UNIT | IS_EXP_AND_AUX_SUPERSET_UNIT):
+		if (1):
 			# Enable the sense input pin
 			GPIO.setup(REC_SENSE_INPUT_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
 	
@@ -357,14 +358,6 @@ class ZeroGUnit():
 				self.rec_control_input_pin_enabled = True
 
 			#print(" -> rec_control_input_pin_enabled is: " + str(self.rec_control_input_pin_enabled))
-                
-		else:
-			# Is Aux Sensor Unit
-			if (VERBOSE_MODE):
-				print(" ~ Enabling Rec Control Input Pin as Input Source ...")
-			GPIO.setup(REC_CONTROL_INPUT_PIN, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
-			self.rec_control_input_pin_enabled = True
-
 		return
 
 
@@ -402,11 +395,7 @@ class ZeroGUnit():
 
 		formatted_date = self.__getFormattedRtcDate()
 		
-		if (IS_EXP_UNIT | IS_EXP_AND_AUX_SUPERSET_UNIT):
-			file_basename = "Experiment_Unit_Telemetry_"
-		else:
-			# Is Aux Unit
-			file_basename = "Aux_Sensor_Unit_Telemetry_"
+		file_basename = "Experiment_Unit_Telemetry_"
 
 		data_file_name = file_basename + str(formatted_date) + ".csv"
 
@@ -430,18 +419,32 @@ class ZeroGUnit():
 		return
 
 
-	def __startDataRecording(self):
+	def __initializeDataRecording(self):
 		if (VERBOSE_MODE):
-			print(" ~ Starting Data Recording ...")
-		
+			print(" ~ Initializing Data Recording ...")
+
+		# The data file (and its header) is created only once, during initialization.
+		# Data is then appended to it only while in Record mode.
 		data_file_name = self.__generateTelemetryFileName()
 		self.TlmFileIo.appendFileAndAddFileHeader(self.data_output_dir, data_file_name, TELEMETRY_FILE_HEADER)
+		self.tlm_file_path = os.path.join(self.data_output_dir, data_file_name)
 
 		if (1):
 			print(" ~ Data file name is: " + str(data_file_name))
 
+		return data_file_name
+
+
+	def __startDataRecording(self):
+		# Called when entering Record mode
+		if (VERBOSE_MODE):
+			print(" ~ Starting Data Recording ...")
+
+		if (self.sampler is not None):
+			return
+
 		# Telemetry lines are written by a background thread so SD card writes never delay a sample
-		self.tlm_writer = BufferedLineWriter(os.path.join(self.data_output_dir, data_file_name), TELEMETRY_FLUSH_INTERVAL_SEC)
+		self.tlm_writer = BufferedLineWriter(self.tlm_file_path, TELEMETRY_FLUSH_INTERVAL_SEC)
 		self.tlm_writer.start()
 
 		# Sensors are sampled on their own thread at a fixed rate, independent of the mode loop and video
@@ -451,17 +454,18 @@ class ZeroGUnit():
 
 		print(" ~ Sampling telemetry at %.1f Hz" % SAMPLE_RATE_HZ)
 
-		return data_file_name
+		return
 
 
 	def __stopDataRecording(self):
+		# Called when leaving Record mode. Stopping the writer flushes the data to the SD card.
 		if (VERBOSE_MODE):
 			print(" ~ Stopping Data Recording ...")
 
 		summary = None
 		if (self.sampler is not None):
 			self.sampler.stop()
-			summary = "Telemetry sampler stopped: " + self.sampler.formatStats()
+			summary = "Telemetry sampler stopped: " + self.sampler.formatTotals()
 			self.sampler = None
 
 		if (self.tlm_writer is not None):
@@ -469,6 +473,14 @@ class ZeroGUnit():
 			self.tlm_writer = None
 
 		return summary
+
+
+	def __logVideoEvent(self, message):
+		# Called by the VideoHandler. Adds the telemetry Elapsed Time so video and data can be lined up.
+		if ((self.sampler is not None) and (self.sampler.start_monotonic is not None)):
+			message += "; telemetry elapsed time %.3f sec" % (time.monotonic() - self.sampler.start_monotonic)
+		self.__logAction(self.__getFormattedRtcTime(":"), message.replace(",", ";"))
+		return
 
 
 	def __checkBackgroundThreads(self):
@@ -538,11 +550,7 @@ class ZeroGUnit():
 
 		formatted_date = self.__getFormattedRtcDate()
 		
-		if (IS_EXP_UNIT):
-			file_basename = "Experiment_Unit_Action_Log_"
-		else:
-			# Is Aux Unit
-			file_basename = "Aux_Sensor_Unit_Action_Log_"
+		file_basename = "Experiment_Unit_Action_Log_"
 
 		data_file_name = file_basename + str(formatted_date) + ".csv"
 
@@ -618,6 +626,35 @@ class ZeroGUnit():
 		return sw_state
 
 
+	def __getDebouncedRecordSwitchState(self):
+		# Returns the switch state that matches the current mode until a different reading
+		# has held for SWITCH_DEBOUNCE_SEC, so a bouncing switch cannot start and stop an
+		# experiment several times.
+		if (self.current_mode == RECORD_MODE):
+			current_mode_state = RECORD_STATE_SW_VALUE
+		else:
+			current_mode_state = STANDBY_STATE_SW_VALUE
+
+		raw_state = self.__getVideoRecordInputState()
+		now = time.monotonic()
+
+		if (raw_state == current_mode_state):
+			self.pending_switch_state = None
+			return current_mode_state
+
+		if (raw_state != self.pending_switch_state):
+			# A new reading: start timing it
+			self.pending_switch_state = raw_state
+			self.pending_switch_since = now
+			return current_mode_state
+
+		if ((now - self.pending_switch_since) >= SWITCH_DEBOUNCE_SEC):
+			self.pending_switch_state = None
+			return raw_state
+
+		return current_mode_state
+
+
 	def __getVideoRecordSwitchState(self):
 		if (VERBOSE_MODE):
 			print(" ~ Getting Video Record Switch State ...")
@@ -669,11 +706,6 @@ class ZeroGUnit():
 		self.TlmFileIo.closeFile()
 		self.BattFileIo.closeFile()
 		self.ActFileIo.closeFile()
-		
-		# Exit the Display
-		if (USE_LCD):
-			self.LH.stopLcdDisplay()
-		# OR Display an Error message
 		return
 
 
@@ -705,14 +737,11 @@ class ZeroGUnit():
 		# Initialize system
 		self.__transitionToInitMode()
 
-		# Start data recording
-		self.__startDataRecording()
-
 		# Then automatically transition into Standby mode
 		self.__transitionToStandbyMode()
 
-		# Telemetry is sampled by the background sampler thread at SAMPLE_RATE_HZ.
-		# This loop only handles the record switch, video rollover and the LCD,
+		# In Record mode, telemetry is sampled by the background sampler thread at SAMPLE_RATE_HZ.
+		# This loop only handles the record switch and video rollover,
 		# so slow work here (like starting the camera) no longer delays samples.
 		mode_period_sec = 1.0 / MODE_UPDATE_RATE_HZ
 		next_iteration_time = time.monotonic()
@@ -747,7 +776,7 @@ class ZeroGUnit():
 			self.VH.updateTimeStruct(current_time_struct)
 
 		# Get the Record switch input state
-		rec_sw_state = self.__getVideoRecordInputState()
+		rec_sw_state = self.__getDebouncedRecordSwitchState()
 		if ((self.current_mode == STANDBY_MODE) and (rec_sw_state == RECORD_STATE_SW_VALUE)):
 			# Then transition to record mode
 			current_time_struct = self.getRtcTimeStruct()
@@ -758,27 +787,6 @@ class ZeroGUnit():
 		else:
 			if (VERBOSE_MODE):
 				print(" ~ Current mode is: " + str(self.current_mode) + " and rec_sw_state is: " + str(rec_sw_state))
-			
-			if (USE_LCD):
-				self.__updateLcdDisplay()
-
-		return
-
-
-	def __updateLcdDisplay(self):
-		if (VERBOSE_MODE):
-			print(" ~ Updating LCD Display ...")
-
-		current_time = self.__getFormattedRtcTime(":", False)
-		
-		if (0):
-			batt_volts = self.__getBatteryTelemetry()
-			batt_percent = 100
-		else:
-			batt_volts = 5.0
-			batt_percent = 100
-
-		self.LH.updateLcdDisplay(current_time, self.current_date, self.current_mode, batt_volts, batt_percent)
 
 		return
 
@@ -792,6 +800,7 @@ class ZeroGUnit():
 			try:
 				bme280_values = self.__readBme280()
 				bno055_values = self.__readBno055()
+				battery_volts = self.__getBatteryTelemetry()
 				break
 			except Exception:
 				if (attempt == MAX_SAMPLE_ATTEMPTS - 1):
@@ -799,7 +808,7 @@ class ZeroGUnit():
 						print(" ~ WARNING: No good Sensor TLM in %d attempts ..." % MAX_SAMPLE_ATTEMPTS)
 					raise # Counted as a failed read by the sampler
 
-		tlm_str = "%s,%s,%s,%s,%.3f" % (formatDate(sample_time, "-"), formatTime(sample_time, ":"), bme280_values, bno055_values, elapsed_sec)
+		tlm_str = "%s,%s,%s,%s,%.3f,%.3f" % (formatDate(sample_time, "-"), formatTime(sample_time, ":"), bme280_values, bno055_values, elapsed_sec, battery_volts)
 
 		if (VERBOSE_MODE):
 			print("   tlm_str is: " + tlm_str)
@@ -896,6 +905,13 @@ class ZeroGUnit():
 		self.bme280.standby_period = adafruit_bme280.STANDBY_TC_0_5
 		time.sleep(0.1) # Let the first continuous conversion complete
 
+		# Run the ADS1115 continuously on the battery channel. Each read then just fetches the
+		# latest conversion (one short I2C read) instead of starting a conversion and waiting
+		# about 8 ms for it, so the battery can be read on every sample.
+		self.ads1113.mode = ADS_Mode.CONTINUOUS
+		self.battery_channel = AnalogIn(self.ads1113, BATTERY_ADC_PIN)
+		self.battery_channel.voltage # The first read selects the channel and waits for its first conversion
+
 		# The BNO055 driver already sets normal power mode and NDOF fusion mode, so this
 		# no longer needs to be repeated for every sample.
 		return
@@ -962,13 +978,13 @@ class ZeroGUnit():
 		if (VERBOSE_MODE):
 			print(" ~ Getting ADS1113 Battery Telemetry ...")
 
-		chan0 = AnalogIn(self.ads1113, ADS.P0)
+		adc_volts = self.battery_channel.voltage
 
 		if (VERBOSE_MODE):
-			print(" ~ Printing Channel Measurements ...")
-			print("   A0: " + str(chan0.value) + " cnts, " + str(chan0.voltage) + " V")
+			print("   A0: " + str(adc_volts) + " V")
 		
-		return chan0.voltage
+		# Undo the voltage divider to get the battery voltage
+		return adc_volts / BATTERY_DIVIDER_RATIO
 
 
 def handleStopSignal(signum, frame):

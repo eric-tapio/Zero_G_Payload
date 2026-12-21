@@ -1,7 +1,4 @@
 #!/bin/bash
-sudo pip3 install adafruit-circuitpython-ssd1306 --break-system-packages
-sudo pip3 install adafruit-circuitpython-pixel-framebuf --break-system-packages
-sudo pip3 install adafruit-circuitpython-ds1307 --break-system-packages
-sudo pip3 install adafruit-circuitpython-bno055 --break-system-packages
-sudo pip3 install adafruit-circuitpython-bme280 --break-system-packages
-sudo pip3 install adafruit-circuitpython-ads1x15 --break-system-packages
+# Installs the pinned library versions listed in zero_g_payload_requirements.txt (same folder as this script)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+sudo pip3 install -r "$SCRIPT_DIR/zero_g_payload_requirements.txt" --break-system-packages

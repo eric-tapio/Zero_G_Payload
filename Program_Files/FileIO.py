@@ -21,51 +21,53 @@ class FileIO:
 	def createFile(self, filename):
 		if (VERBOSE_OUTPUT):
 			print(" ~ Creating file: ", filename)
+		self.full_src_file_name = filename # Remembered so writeStrToFile() can reopen it
 		self.fid = open(filename, 'w', encoding="UTF-8", newline='') # using '' to enable universal newlines mode  # See https://docs.python.org/3/library/io.html#io.TextIOWrapper
 		return
 
 
-	def openFile1(self, full_src_file_name):
+	def OpenFileInCurrDirToRead(self, full_src_file_name):
 		if (VERBOSE_OUTPUT):
 			print(" ~ Opening file for reading: ", full_src_file_name)
-		self.fid = open(full_src_file_name, 'r')
+		self.fid = open(full_src_file_name, 'r', encoding="UTF-8", newline='')
 		return
 	
 
-	def openFile2(self, src_dir, filename):
+	def OpenFileToRead(self, src_dir, filename):
 		if (VERBOSE_OUTPUT):
 			print(" ~ Opening file for reading: ", filename)
 		full_src_file_name = os.path.join(src_dir, filename)
-		self.fid = open(full_src_file_name, 'r')
+		self.fid = open(full_src_file_name, 'r', encoding="UTF-8", newline='')
 		return
 
 
-	def appendFile4(self, full_src_file_name):
+	def appendFileInCurrDir(self, full_src_file_name):
 		if (VERBOSE_OUTPUT):
 			print(" ~ Opening file for appending: ", full_src_file_name)
+		self.full_src_file_name = full_src_file_name # Remembered so writeStrToFile() can reopen it
 		self.fid = open(full_src_file_name, 'a', encoding="UTF-8", newline='')
 		return
 
 	
-	def appendFile2(self, src_dir, filename):
-		if (VERBOSE_OUTPUT):
-			print(" ~ Opening file for appending: ", filename)
-		full_src_file_name = os.path.join(src_dir, filename)
-		fid = open(full_src_file_name, 'a')
-		return fid
+#	def appendFile(self, src_dir, filename):
+#		if (VERBOSE_OUTPUT):
+#			print(" ~ Opening file for appending: ", filename)
+#		full_src_file_name = os.path.join(src_dir, filename)
+#		fid = open(full_src_file_name, 'a')
+#		return fid
 
 
-	def appendFile3(self, src_dir, filename):
-		if (VERBOSE_OUTPUT):
-			print(" ~ Opening file for appending: ", filename)
-		full_src_file_name = os.path.join(src_dir, filename)
-		self.fid = open(full_src_file_name, 'a', encoding="UTF-8", newline='')
-		return
+#	def appendFile(self, src_dir, filename):
+#		if (VERBOSE_OUTPUT):
+#			print(" ~ Opening file for appending: ", filename)
+#		full_src_file_name = os.path.join(src_dir, filename)
+#		self.fid = open(full_src_file_name, 'a', encoding="UTF-8", newline='')
+#		return
 
 
 	def __appendFile(self):
 		if (VERBOSE_OUTPUT):
-			print(" ~ Opening file for appending: ", filename)
+			print(" ~ Opening file for appending: ", self.full_src_file_name)
 		self.fid = open(self.full_src_file_name, 'a', encoding="UTF-8", newline='')
 		return
 
@@ -75,13 +77,16 @@ class FileIO:
 			print(" ~ Opening file for appending: ", filename)
 
 		self.full_src_file_name = os.path.join(src_dir, filename)
-	# Determine if file exists
+		
+		# Determine if file exists
 		file_exists = self.fileExists(self.full_src_file_name)
 		self.fid = open(self.full_src_file_name, 'a', encoding="UTF-8", newline='')
+
 		if not(file_exists):
-		# Then open the file and add the file header
+			# Then open the file and add the file header
 			self.writeStrToFile(file_header_str)
-	# New. Close the file
+	
+		# Close the file
 		self.closeFile()
 		return
 
@@ -92,6 +97,7 @@ class FileIO:
 		#read_data = fid.read()
 		read_data = self.fid.readlines()
 		return read_data
+
 
 	def writeStrToFile(self, string):
 		if (VERBOSE_OUTPUT):
@@ -126,14 +132,6 @@ class FileIO:
 		string = self.decodeBytesToString(byte_string)
 		self.writeStrToFile(string)
 		return
-
-## Not exactly what it does, but something will be needed eventualy
-##	def readByteStrFromFile(self, byte_string):
-##		if (VERBOSE_OUTPUT):
-##			print(" ~ Reading byte string from file:")
-##		string = self.convertBytesToString(byte_string)
-##		writeStrToFile(string)
-##		return
 
 	
 	def convertStringToBytes(self, string):
@@ -276,7 +274,7 @@ if __name__ == '__main__':
 
 	# Append the file
 	print(" ~ Appending %s" % full_filename)
-	fio.appendFile1(full_filename)
+	fio.appendFileInCurrDir(full_filename)
 
 	# Append string to the file
 	string = "I forgot to add this one thing with the full filename."
@@ -288,7 +286,7 @@ if __name__ == '__main__':
 
 	# Append the file
 	print(" ~ Appending %s" % full_filename)
-	fio.appendFile1(full_filename)
+	fio.appendFileInCurrDir(full_filename)
 
 	# Append string to the file
 	string = "And this one other thing with separate path and filename."
@@ -303,10 +301,9 @@ if __name__ == '__main__':
 		# Read back the file
 		# Open the file in append mode
 		print(" ~ Opening file in append mode: %s" % full_filename)
-		#fid = fio.appendFile2(dir_basename, filename)
-		fio.openFile2(dir_basename, filename)
+		fio.OpenFileToRead(dir_basename, filename)
 	
-	# Note: in order to read a file, the file must be opened with read permissions (only)
+		# Note: in order to read a file, the file must be opened with read permissions (only)
 		print(" ~ Reading file ...")
 		data = fio.readFile()
 
@@ -339,8 +336,7 @@ if __name__ == '__main__':
 		# Read back the file
 		# Open the file in append mode
 		print(" ~ Opening file in append mode: %s" % full_filename)
-		#fid = fio.appendFile2(dir_basename, filename)
-		fio.openFile2(dir_basename, filename)
+		fio.OpenFileToRead(dir_basename, filename)
 
 		print(" ~ Reading file ...")
 		data = fio.readFile()

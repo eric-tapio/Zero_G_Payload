@@ -1,0 +1,10 @@
+# Python libraries for the Zero G Payload, pinned to versions the code was checked against.
+# Installed by pip_install_zero_g_payload_dependencies.sh. Update deliberately, then test on the Pi.
+# picamera2 is not listed: it comes from Raspberry Pi OS (apt package python3-picamera2).
+adafruit-blinka==10.5.0
+adafruit-circuitpython-bno055==6.0.0
+adafruit-circuitpython-bme280==2.6.32
+adafruit-circuitpython-ads1x15==3.0.6
+adafruit-circuitpython-ds1307==2.1.27
+adafruit-circuitpython-ssd1306==2.12.24
+adafruit-circuitpython-pixel-framebuf==1.1.20

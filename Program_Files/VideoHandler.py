@@ -4,6 +4,7 @@ from picamera2.encoders import H264Encoder
 from picamera2.outputs import FfmpegOutput
 import time
 import os
+import shutil
 from os.path import join
 
 VERBOSE_MODE = False
@@ -13,15 +14,20 @@ VIDEO_EXT = ".mp4"
 VIDEO_FRAME_RATE = 30
 VIDEO_BITRATE = 15000000 # 15 Mbps; the Pi H.264 encoder tops out around 25 Mbps
 LENS_POSITION = 15 # Manual focus at the closest lens position (to the camera)
+BYTES_PER_MB = 1024 * 1024
+LOW_FREE_SPACE_WARNING_MB = 2000  # Log a warning when a new video file starts with less free space than this
+MIN_FREE_SPACE_TO_RECORD_MB = 500 # Do not start a new video file below this; telemetry keeps recording
 NUM_SEC_IN_HR = 60 * 60
 NUM_SEC_IN_MIN = 60
 
 class VideoHandler():
-	def __init__(self, video_output_dir):
+	def __init__(self, video_output_dir, log_function=None):
 		if (VERBOSE_MODE):
 			print(" ~ Constructing Video Handler Object ...")
 
 		self.save_to_dir = video_output_dir
+		# Called with a message when a video file starts, or for a disk space warning
+		self.log_function = log_function
 		self.recording_in_progress = False
 		self.video_filename = ""
 		#self.max_record_duration_reached = False
@@ -68,9 +74,43 @@ class VideoHandler():
 		self.recording_in_progress = True
 		
 		# Start the camera
-		self.__startCamera()
+		if (self.__enoughFreeSpace()):
+			self.__startCamera()
+			self.__logFileStarted()
+		else:
+			self.recording_in_progress = False
  
 		return
+
+
+	def __log(self, message):
+		if (self.log_function is not None):
+			self.log_function(message)
+		else:
+			print(" ~ " + message)
+		return
+
+
+	def __logFileStarted(self):
+		# Logged right after the encoder (and camera) start, so the next frame goes to this file.
+		# The action log entry ties the file to the telemetry Elapsed Time clock to within about a frame.
+		self.__log("Video file started: " + os.path.basename(self.video_filename))
+		return
+
+
+	def getFreeSpaceMb(self):
+		return shutil.disk_usage(self.save_to_dir).free / BYTES_PER_MB
+
+
+	def __enoughFreeSpace(self):
+		free_mb = self.getFreeSpaceMb()
+		minutes_left = free_mb * BYTES_PER_MB * 8.0 / VIDEO_BITRATE / 60.0
+		if (free_mb < MIN_FREE_SPACE_TO_RECORD_MB):
+			self.__log("ERROR: Only %.0f MB free on the SD card. Video is stopped; telemetry continues" % free_mb)
+			return False
+		if (free_mb < LOW_FREE_SPACE_WARNING_MB):
+			self.__log("WARNING: Low free space on the SD card: %.0f MB (about %.0f minutes of video)" % (free_mb, minutes_left))
+		return True
 	
 
 	def __constructVideoFilename(self):
@@ -81,7 +121,7 @@ class VideoHandler():
 
 		# Construct the video Filename from the self.record_start_time
 		#filename = ("Experiment_Unit_Video_%d-%d-%d__%d-%02d-%02d%s" % (self.record_start_time.tm_year, self.record_start_time.tm_mon, self.record_start_time.tm_mday, self.record_start_time.tm_hour, self.record_start_time.tm_min, self.record_start_time.tm_sec, VIDEO_EXT))
-		filename = ("Experiment_Unit_Video_%d-%d-%d__%d-%02d-%02d%s" % (self.record_start_time.year, self.record_start_time.month, self.record_start_time.day, self.record_start_time.hour, self.record_start_time.minute, self.record_start_time.second, VIDEO_EXT))
+		filename = ("Experiment_Unit_Video_%04d-%02d-%02d__%02d-%02d-%02d%s" % (self.record_start_time.year, self.record_start_time.month, self.record_start_time.day, self.record_start_time.hour, self.record_start_time.minute, self.record_start_time.second, VIDEO_EXT))
 
 		#print(" ~ filename is: " + filename)
 
@@ -156,12 +196,18 @@ class VideoHandler():
 		# Finish the current file
 		self.picam2.stop_encoder()
 
+		if not (self.__enoughFreeSpace()):
+			self.recording_in_progress = False
+			self.__stopCamera()
+			return
+
 		# Start the next file from the same running camera
 		self.current_time = time
 		self.record_start_time = self.current_time
 		self.record_time_remaining = MAX_RECORD_DURATION_IN_SEC
 		self.__constructVideoFilename()
 		self.__startEncoder()
+		self.__logFileStarted()
 
 		return
 
