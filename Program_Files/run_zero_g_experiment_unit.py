@@ -15,6 +15,7 @@ import adafruit_bno055
 from adafruit_bme280 import advanced as adafruit_bme280
 import adafruit_ads1x15.ads1115 as ADS
 from adafruit_ads1x15.analog_in import AnalogIn
+from adafruit_ads1x15.ads1x15 import Mode as ADS_Mode
 
 import logging
 import math
@@ -46,6 +47,9 @@ LOW_VALUE = 0
 
 ADC_ADDRESS = 0x48
 ADC_GAIN = 2
+# Battery voltage is read on ADC channel A0. Library v2 names it ADS.P0; v3 removed that name, but the value is 0 in both.
+BATTERY_ADC_PIN = getattr(ADS, "P0", 0)
+BATTERY_VOLTAGE_SCALE = 1.0 # Multiplier from ADC volts to battery volts (set to the voltage divider ratio, if one is used)
 
 RECORD_STATE_SW_VALUE = HIGH_VALUE
 STANDBY_STATE_SW_VALUE = LOW_VALUE
@@ -76,7 +80,7 @@ BNO055_QUAT_SCALE = 1.0 / (1 << 14)             # unitless per LSB
 VERBOSE_MODE = False
 DISPLAY_WARNINGS = False
 
-TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Temp [deg C],Humidity [%],Pressure [hPa],Altitude [m],Quaternion Quality [unitless], Quaternion_i [unitless],Quaternion_j [unitless],Quaternion_k [unitless],Quaternion_w [unitless],Gyro Quality [unitless],Gyro_x [rad/sec],Gyro_y [rad/sec] ,Gyro_z [rad/sec], Accelerometer Quality [unitless],Accel_x [rad/sec^2],Accel_y [rad/sec^2], Accel_z [rad/sec^2],G_x [rad/sec^2],G_y [rad/sec^2],G_z [rad/sec^2],Magnetometer Quality [unitless],M_x [Teslas],M_y [Teslas],M_z [Teslas],Elapsed Time [sec]"
+TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Temp [deg C],Humidity [%],Pressure [hPa],Altitude [m],Quaternion Quality [unitless], Quaternion_i [unitless],Quaternion_j [unitless],Quaternion_k [unitless],Quaternion_w [unitless],Gyro Quality [unitless],Gyro_x [rad/sec],Gyro_y [rad/sec] ,Gyro_z [rad/sec], Accelerometer Quality [unitless],Accel_x [rad/sec^2],Accel_y [rad/sec^2], Accel_z [rad/sec^2],G_x [rad/sec^2],G_y [rad/sec^2],G_z [rad/sec^2],Magnetometer Quality [unitless],M_x [Teslas],M_y [Teslas],M_z [Teslas],Elapsed Time [sec],Battery Voltage [V]"
 ACTION_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Action"
 BATTERY_TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Battery Voltage [V],Battery Level [%]"
 
@@ -747,6 +751,7 @@ class ZeroGUnit():
 			try:
 				bme280_values = self.__readBme280()
 				bno055_values = self.__readBno055()
+				battery_volts = self.__getBatteryTelemetry()
 				break
 			except Exception:
 				if (attempt == MAX_SAMPLE_ATTEMPTS - 1):
@@ -754,7 +759,7 @@ class ZeroGUnit():
 						print(" ~ WARNING: No good Sensor TLM in %d attempts ..." % MAX_SAMPLE_ATTEMPTS)
 					raise # Counted as a failed read by the sampler
 
-		tlm_str = "%s,%s,%s,%s,%.3f" % (formatDate(sample_time, "-"), formatTime(sample_time, ":"), bme280_values, bno055_values, elapsed_sec)
+		tlm_str = "%s,%s,%s,%s,%.3f,%.3f" % (formatDate(sample_time, "-"), formatTime(sample_time, ":"), bme280_values, bno055_values, elapsed_sec, battery_volts)
 
 		if (VERBOSE_MODE):
 			print("   tlm_str is: " + tlm_str)
@@ -851,6 +856,13 @@ class ZeroGUnit():
 		self.bme280.standby_period = adafruit_bme280.STANDBY_TC_0_5
 		time.sleep(0.1) # Let the first continuous conversion complete
 
+		# Run the ADS1115 continuously on the battery channel. Each read then just fetches the
+		# latest conversion (one short I2C read) instead of starting a conversion and waiting
+		# about 8 ms for it, so the battery can be read on every sample.
+		self.ads1113.mode = ADS_Mode.CONTINUOUS
+		self.battery_channel = AnalogIn(self.ads1113, BATTERY_ADC_PIN)
+		self.battery_channel.voltage # The first read selects the channel and waits for its first conversion
+
 		# The BNO055 driver already sets normal power mode and NDOF fusion mode, so this
 		# no longer needs to be repeated for every sample.
 		return
@@ -917,13 +929,12 @@ class ZeroGUnit():
 		if (VERBOSE_MODE):
 			print(" ~ Getting ADS1113 Battery Telemetry ...")
 
-		chan0 = AnalogIn(self.ads1113, ADS.P0)
+		adc_volts = self.battery_channel.voltage
 
 		if (VERBOSE_MODE):
-			print(" ~ Printing Channel Measurements ...")
-			print("   A0: " + str(chan0.value) + " cnts, " + str(chan0.voltage) + " V")
+			print("   A0: " + str(adc_volts) + " V")
 		
-		return chan0.voltage
+		return BATTERY_VOLTAGE_SCALE * adc_volts
 
 
 def handleStopSignal(signum, frame):
