@@ -54,6 +54,7 @@ BATTERY_ADC_PIN = getattr(ADS, "P0", 0)
 BATTERY_DIVIDER_RATIO = 1.0 / 4.0
 
 RECORD_STATE_SW_VALUE = HIGH_VALUE
+SWITCH_DEBOUNCE_SEC = 0.2 # The record switch must hold a new position this long before the mode changes
 STANDBY_STATE_SW_VALUE = LOW_VALUE
 
 INIT_MODE = 0
@@ -82,14 +83,21 @@ BNO055_QUAT_SCALE = 1.0 / (1 << 14)             # unitless per LSB
 VERBOSE_MODE = False
 DISPLAY_WARNINGS = False
 
-TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Temp [deg C],Humidity [%],Pressure [hPa],Altitude [m],Quaternion Quality [unitless], Quaternion_i [unitless],Quaternion_j [unitless],Quaternion_k [unitless],Quaternion_w [unitless],Gyro Quality [unitless],Gyro_x [rad/sec],Gyro_y [rad/sec] ,Gyro_z [rad/sec], Accelerometer Quality [unitless],Accel_x [rad/sec^2],Accel_y [rad/sec^2], Accel_z [rad/sec^2],G_x [rad/sec^2],G_y [rad/sec^2],G_z [rad/sec^2],Magnetometer Quality [unitless],M_x [Teslas],M_y [Teslas],M_z [Teslas],Elapsed Time [sec],Battery Voltage [V]"
-ACTION_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Action"
-BATTERY_TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Battery Voltage [V],Battery Level [%]"
+# Column order must match __sampleTelemetry(). Units are those returned by the sensors:
+# BNO055 quaternion is saved in w, x, y, z order; accel and gravity in m/s^2; gyro in rad/s; magnetometer in microteslas
+TELEMETRY_FILE_HEADER = ("Date [yyyy-mm-dd],Time [HH:MM:SS.SS],Temp [deg C],Humidity [%],Pressure [hPa],Altitude [m],"
+	"Quaternion Quality [unitless],Quaternion_w [unitless],Quaternion_x [unitless],Quaternion_y [unitless],Quaternion_z [unitless],"
+	"Gyro Quality [unitless],Gyro_x [rad/sec],Gyro_y [rad/sec],Gyro_z [rad/sec],"
+	"Accelerometer Quality [unitless],Accel_x [m/sec^2],Accel_y [m/sec^2],Accel_z [m/sec^2],G_x [m/sec^2],G_y [m/sec^2],G_z [m/sec^2],"
+	"Magnetometer Quality [unitless],M_x [uT],M_y [uT],M_z [uT],"
+	"Elapsed Time [sec],Battery Voltage [V]")
+ACTION_FILE_HEADER = "Date [yyyy-mm-dd],Time [HH:MM:SS.SS],Action"
+BATTERY_TELEMETRY_FILE_HEADER = "Date [yyyy-mm-dd],Time [HH:MM:SS.SS],Battery Voltage [V],Battery Level [%]"
 
 
 
 def formatDate(dt, delimeter="_"):
-	return "%d%c%d%c%d" % (dt.year, delimeter, dt.month, delimeter, dt.day)
+	return "%04d%c%02d%c%02d" % (dt.year, delimeter, dt.month, delimeter, dt.day)
 
 
 def formatTime(dt, delimeter="_", include_ms_field=True):
@@ -98,8 +106,8 @@ def formatTime(dt, delimeter="_", include_ms_field=True):
 		hundredths = round(dt.microsecond / 10000)
 		if (hundredths == 100):
 			hundredths = 99
-		return "%d%c%02d%c%02d.%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second, hundredths)
-	return "%d%c%02d%c%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second)
+		return "%02d%c%02d%c%02d.%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second, hundredths)
+	return "%02d%c%02d%c%02d" % (dt.hour, delimeter, dt.minute, delimeter, dt.second)
 
 
 def joinValues(values):
@@ -127,10 +135,12 @@ class ZeroGUnit():
 		self.video_output_dir = os.path.join(self.data_output_base_dir, "Video")
 		self.bno055_cal_file_dir = "/home/zerog/Zero_G_Payload/Sensor_Calibration_Data"
 		self.bno055_cal_filename = "BNO055_Calibration_File.json"
-		self.VH = VideoHandler(self.video_output_dir)
+		self.VH = VideoHandler(self.video_output_dir, self.__logVideoEvent)
 
 		self.current_mode = None
 		self.sampler = None
+		self.pending_switch_state = None # Record switch reading waiting to be confirmed (debounce)
+		self.pending_switch_since = None
 		self.tlm_writer = None
 		self.bno055_burst_buffer = bytearray(BNO055_BURST_STRUCT.size)
 		if (VERBOSE_MODE):					
@@ -465,6 +475,14 @@ class ZeroGUnit():
 		return summary
 
 
+	def __logVideoEvent(self, message):
+		# Called by the VideoHandler. Adds the telemetry Elapsed Time so video and data can be lined up.
+		if ((self.sampler is not None) and (self.sampler.start_monotonic is not None)):
+			message += "; telemetry elapsed time %.3f sec" % (time.monotonic() - self.sampler.start_monotonic)
+		self.__logAction(self.__getFormattedRtcTime(":"), message.replace(",", ";"))
+		return
+
+
 	def __checkBackgroundThreads(self):
 		# Errors in the sampler or writer threads are re-raised here so the main error handling sees them
 		if ((self.sampler is not None) and (self.sampler.error is not None)):
@@ -608,6 +626,35 @@ class ZeroGUnit():
 		return sw_state
 
 
+	def __getDebouncedRecordSwitchState(self):
+		# Returns the switch state that matches the current mode until a different reading
+		# has held for SWITCH_DEBOUNCE_SEC, so a bouncing switch cannot start and stop an
+		# experiment several times.
+		if (self.current_mode == RECORD_MODE):
+			current_mode_state = RECORD_STATE_SW_VALUE
+		else:
+			current_mode_state = STANDBY_STATE_SW_VALUE
+
+		raw_state = self.__getVideoRecordInputState()
+		now = time.monotonic()
+
+		if (raw_state == current_mode_state):
+			self.pending_switch_state = None
+			return current_mode_state
+
+		if (raw_state != self.pending_switch_state):
+			# A new reading: start timing it
+			self.pending_switch_state = raw_state
+			self.pending_switch_since = now
+			return current_mode_state
+
+		if ((now - self.pending_switch_since) >= SWITCH_DEBOUNCE_SEC):
+			self.pending_switch_state = None
+			return raw_state
+
+		return current_mode_state
+
+
 	def __getVideoRecordSwitchState(self):
 		if (VERBOSE_MODE):
 			print(" ~ Getting Video Record Switch State ...")
@@ -729,7 +776,7 @@ class ZeroGUnit():
 			self.VH.updateTimeStruct(current_time_struct)
 
 		# Get the Record switch input state
-		rec_sw_state = self.__getVideoRecordInputState()
+		rec_sw_state = self.__getDebouncedRecordSwitchState()
 		if ((self.current_mode == STANDBY_MODE) and (rec_sw_state == RECORD_STATE_SW_VALUE)):
 			# Then transition to record mode
 			current_time_struct = self.getRtcTimeStruct()

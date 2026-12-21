@@ -28,3 +28,18 @@ wall-clock multiples of the period (e.g. `.0`, `.1`, `.2` s at 10 Hz).
   the action log at the end of each experiment.
 
 Off-device tests for the sampler: `python3 -m unittest discover -s Tests -v`
+
+## Data and logging notes
+
+- Telemetry columns: the BNO055 quaternion is saved in w, x, y, z order;
+  acceleration and gravity are in m/s^2, gyro in rad/s, magnetometer in uT.
+  Dates are `yyyy-mm-dd` and times `HH:MM:SS.SS`, zero padded.
+- Each video file start is written to the action log with the telemetry
+  `Elapsed Time`, so video and data can be lined up (to within about a frame).
+- The record switch must hold a new position for `SWITCH_DEBOUNCE_SEC` (0.2 s)
+  before the mode changes.
+- Free SD card space is checked whenever a video file starts: a warning is
+  logged below `LOW_FREE_SPACE_WARNING_MB`, and below
+  `MIN_FREE_SPACE_TO_RECORD_MB` video stops while telemetry keeps recording.
+- Python library versions are pinned in
+  `Scripts/zero_g_payload_requirements.txt`.
