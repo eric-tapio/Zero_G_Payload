@@ -80,10 +80,13 @@ class PeriodicSamplerTests(unittest.TestCase):
 		self.assertIsInstance(stats["last_exception"], IOError)
 
 
-	def test_stats_reset(self):
+	def test_stats_reset_keeps_totals(self):
 		sampler = self.runSampler(0.2, lambda index, elapsed: None)
-		self.assertGreater(sampler.getStats(reset=True)["sample_count"], 0)
-		self.assertEqual(sampler.getStats()["sample_count"], 0)
+		count = sampler.getStats(reset=True)["sample_count"]
+		self.assertGreater(count, 0)
+		stats = sampler.getStats()
+		self.assertEqual(stats["sample_count"], 0)
+		self.assertEqual(stats["total_sample_count"], count)
 
 
 	def test_wall_clock_alignment(self):

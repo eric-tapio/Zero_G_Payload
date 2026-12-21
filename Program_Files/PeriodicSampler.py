@@ -54,6 +54,11 @@ class PeriodicSampler(threading.Thread):
 		self.realtime_priority_enabled = False
 		self.start_monotonic = None
 
+		# Totals since the sampler started (never reset)
+		self.total_sample_count = 0
+		self.total_failed_count = 0
+		self.total_missed_count = 0
+
 		self.__resetStats()
 
 
@@ -85,6 +90,9 @@ class PeriodicSampler(threading.Thread):
 				"max_duration_ms": 1000.0 * self.max_duration_sec,
 				"last_exception": self.last_exception,
 				"realtime_priority": self.realtime_priority_enabled,
+				"total_sample_count": self.total_sample_count,
+				"total_failed_count": self.total_failed_count,
+				"total_missed_count": self.total_missed_count,
 			}
 			if (reset):
 				self.__resetStats()
@@ -97,6 +105,12 @@ class PeriodicSampler(threading.Thread):
 		return ("%d samples at %.1f Hz, %d missed slots, %d failed reads, wake-up lateness avg %.2f ms / max %.2f ms, longest sample %.1f ms" %
 			(stats["sample_count"], 1.0 / self.period_sec, stats["missed_count"], stats["failed_count"],
 			stats["avg_late_ms"], stats["max_late_ms"], stats["max_duration_ms"]))
+
+
+	def formatTotals(self):
+		stats = self.getStats()
+		return ("%d samples at %.1f Hz, %d missed slots, %d failed reads" %
+			(stats["total_sample_count"], 1.0 / self.period_sec, stats["total_missed_count"], stats["total_failed_count"]))
 
 
 	def __trySetRealtimePriority(self):
@@ -145,6 +159,7 @@ class PeriodicSampler(threading.Thread):
 				with self._stats_lock:
 					late = max(0.0, wake - deadline)
 					self.sample_count += 1
+					self.total_sample_count += 1
 					self.sum_late_sec += late
 					if (late > self.max_late_sec):
 						self.max_late_sec = late
@@ -153,6 +168,7 @@ class PeriodicSampler(threading.Thread):
 						self.max_duration_sec = duration
 					if (failed):
 						self.failed_count += 1
+						self.total_failed_count += 1
 						self.last_exception = exception
 
 				# Move to the next slot. If we are already too far behind it, skip
@@ -164,6 +180,7 @@ class PeriodicSampler(threading.Thread):
 					slot += skipped
 					with self._stats_lock:
 						self.missed_count += skipped
+						self.total_missed_count += skipped
 
 		except BaseException as e:
 			# Surface the problem to the main thread, which checks .error

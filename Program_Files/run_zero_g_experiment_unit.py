@@ -25,7 +25,6 @@ import threading
 from FileIO import *
 #from FileHandler import *
 from VideoHandler import *
-from LcdHandler import *
 from JsonFileIO import *
 from PeriodicSampler import PeriodicSampler, BufferedLineWriter
 
@@ -76,11 +75,6 @@ BNO055_QUAT_SCALE = 1.0 / (1 << 14)             # unitless per LSB
 
 VERBOSE_MODE = False
 DISPLAY_WARNINGS = False
-
-IS_EXP_UNIT = 0
-IS_AUX_SENSOR_UNIT = 0
-IS_EXP_AND_AUX_SUPERSET_UNIT = 1
-USE_LCD = False #True # False since using handheld units
 
 TELEMETRY_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Temp [deg C],Humidity [%],Pressure [hPa],Altitude [m],Quaternion Quality [unitless], Quaternion_i [unitless],Quaternion_j [unitless],Quaternion_k [unitless],Quaternion_w [unitless],Gyro Quality [unitless],Gyro_x [rad/sec],Gyro_y [rad/sec] ,Gyro_z [rad/sec], Accelerometer Quality [unitless],Accel_x [rad/sec^2],Accel_y [rad/sec^2], Accel_z [rad/sec^2],G_x [rad/sec^2],G_y [rad/sec^2],G_z [rad/sec^2],Magnetometer Quality [unitless],M_x [Teslas],M_y [Teslas],M_z [Teslas],Elapsed Time [sec]"
 ACTION_FILE_HEADER = "Date [yyyy-dd-mm],Time [HH:MM:SS.SS],Action"
@@ -136,9 +130,6 @@ class ZeroGUnit():
 		if (VERBOSE_MODE):					
 			self.VH.print()
 
-		if (USE_LCD):
-			self.LH = LcdHandler()
-
 		self.printUnitIdentity()
 
 
@@ -157,14 +148,7 @@ class ZeroGUnit():
 
 
 	def printUnitIdentity(self):
-		if (IS_EXP_UNIT):
-			print(" ~ Note: This unit is being run as an EXPERIMENT UNIT ...")
-		elif (IS_AUX_SENSOR_UNIT):
-			print(" ~ Note: This unit is being run as an AUXILIARY SENSOR UNIT ...")
-		elif (IS_EXP_AND_AUX_SUPERSET_UNIT):
-			print(" ~ Note: This unit is being run as an EXPERIMENT AND AUXILIARY SENSOR SUPERSET UNIT ...")
-		else:
-			print(" ~ Error: Invalid Unit Identity type encountered ...")
+		print(" ~ Note: This unit is being run as an Hand-held EXPERIMENT AND AUXILIARY SENSOR SUPERSET UNIT ...")
 		return
 
 
@@ -185,12 +169,11 @@ class ZeroGUnit():
 
 		#print(" ~ In __transitionToInitMode, self.current_date is: " + str(self.current_date))
 
-		# Start SPI devices
-		if (USE_LCD):
-			self.LH.startLcdDisplay()
-
 		# Create output directories
 		self.__createOutputDirs()
+
+		# Create the telemetry data file (data is only written to it in Record mode)
+		self.__initializeDataRecording()
 		
 		# Start Action Logging
 		self.__startActionLogging()
@@ -212,11 +195,17 @@ class ZeroGUnit():
 			print(" ~ Transitioning to Standby Mode ...")
 		self.current_mode = STANDBY_MODE
 
+		# Stop data recording: no telemetry is recorded outside of an experiment
+		sampler_summary = self.__stopDataRecording()
+
 		# Get the current RTC time
 		current_time = self.__getFormattedRtcTime(":")
 		#print(" ~ In __transitionToStandbyMode, current_time is: " + str(current_time))
 
 		# Log to the action file change in mode
+		if (sampler_summary is not None):
+			print(" ~ " + sampler_summary)
+			self.__logAction(current_time, sampler_summary.replace(",", ";"))
 		self.__logAction(current_time, "Transitioned to Standby Mode")
 
 		# Record the current battery telemetry
@@ -226,9 +215,6 @@ class ZeroGUnit():
 		self.__setLedState(GREEN_LED_PIN, HIGH_VALUE)
 		self.__setLedState(RED_LED_PIN, LOW_VALUE)
 		self.__turnExperimentLightOff()
-		
-		if (USE_LCD):
-			self.__updateLcdDisplay()
 
 		# Stop video recording
 		self.__stopVideoRecording()
@@ -241,6 +227,9 @@ class ZeroGUnit():
 			print(" ~ Transitioning to Record Mode ...")
 
 		self.current_mode = RECORD_MODE
+
+		# Start data recording first; the sampler runs on its own thread, so starting the camera below does not delay it
+		self.__startDataRecording()
 
 		# Get the current RTC time
 		current_time = self.__getFormattedRtcTime(":")
@@ -256,9 +245,6 @@ class ZeroGUnit():
 		self.__setLedState(GREEN_LED_PIN, LOW_VALUE)
 		self.__setLedState(RED_LED_PIN, HIGH_VALUE)
 
-		if (USE_LCD):
-			self.__updateLcdDisplay()
-		
 		self.__turnExperimentLightOn()
 
 		# Start video recording
@@ -332,8 +318,7 @@ class ZeroGUnit():
 		if (VERBOSE_MODE):
 			print(" ~ Enabling Rec Input Source ...")
 
-		# For Aux unit, will not want to do this:
-		if (IS_EXP_UNIT | IS_EXP_AND_AUX_SUPERSET_UNIT):
+		if (1):
 			# Enable the sense input pin
 			GPIO.setup(REC_SENSE_INPUT_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
 	
@@ -357,14 +342,6 @@ class ZeroGUnit():
 				self.rec_control_input_pin_enabled = True
 
 			#print(" -> rec_control_input_pin_enabled is: " + str(self.rec_control_input_pin_enabled))
-                
-		else:
-			# Is Aux Sensor Unit
-			if (VERBOSE_MODE):
-				print(" ~ Enabling Rec Control Input Pin as Input Source ...")
-			GPIO.setup(REC_CONTROL_INPUT_PIN, GPIO.IN, pull_up_down=GPIO.PUD_DOWN)
-			self.rec_control_input_pin_enabled = True
-
 		return
 
 
@@ -402,11 +379,7 @@ class ZeroGUnit():
 
 		formatted_date = self.__getFormattedRtcDate()
 		
-		if (IS_EXP_UNIT | IS_EXP_AND_AUX_SUPERSET_UNIT):
-			file_basename = "Experiment_Unit_Telemetry_"
-		else:
-			# Is Aux Unit
-			file_basename = "Aux_Sensor_Unit_Telemetry_"
+		file_basename = "Experiment_Unit_Telemetry_"
 
 		data_file_name = file_basename + str(formatted_date) + ".csv"
 
@@ -430,18 +403,32 @@ class ZeroGUnit():
 		return
 
 
-	def __startDataRecording(self):
+	def __initializeDataRecording(self):
 		if (VERBOSE_MODE):
-			print(" ~ Starting Data Recording ...")
-		
+			print(" ~ Initializing Data Recording ...")
+
+		# The data file (and its header) is created only once, during initialization.
+		# Data is then appended to it only while in Record mode.
 		data_file_name = self.__generateTelemetryFileName()
 		self.TlmFileIo.appendFileAndAddFileHeader(self.data_output_dir, data_file_name, TELEMETRY_FILE_HEADER)
+		self.tlm_file_path = os.path.join(self.data_output_dir, data_file_name)
 
 		if (1):
 			print(" ~ Data file name is: " + str(data_file_name))
 
+		return data_file_name
+
+
+	def __startDataRecording(self):
+		# Called when entering Record mode
+		if (VERBOSE_MODE):
+			print(" ~ Starting Data Recording ...")
+
+		if (self.sampler is not None):
+			return
+
 		# Telemetry lines are written by a background thread so SD card writes never delay a sample
-		self.tlm_writer = BufferedLineWriter(os.path.join(self.data_output_dir, data_file_name), TELEMETRY_FLUSH_INTERVAL_SEC)
+		self.tlm_writer = BufferedLineWriter(self.tlm_file_path, TELEMETRY_FLUSH_INTERVAL_SEC)
 		self.tlm_writer.start()
 
 		# Sensors are sampled on their own thread at a fixed rate, independent of the mode loop and video
@@ -451,17 +438,18 @@ class ZeroGUnit():
 
 		print(" ~ Sampling telemetry at %.1f Hz" % SAMPLE_RATE_HZ)
 
-		return data_file_name
+		return
 
 
 	def __stopDataRecording(self):
+		# Called when leaving Record mode. Stopping the writer flushes the data to the SD card.
 		if (VERBOSE_MODE):
 			print(" ~ Stopping Data Recording ...")
 
 		summary = None
 		if (self.sampler is not None):
 			self.sampler.stop()
-			summary = "Telemetry sampler stopped: " + self.sampler.formatStats()
+			summary = "Telemetry sampler stopped: " + self.sampler.formatTotals()
 			self.sampler = None
 
 		if (self.tlm_writer is not None):
@@ -538,11 +526,7 @@ class ZeroGUnit():
 
 		formatted_date = self.__getFormattedRtcDate()
 		
-		if (IS_EXP_UNIT):
-			file_basename = "Experiment_Unit_Action_Log_"
-		else:
-			# Is Aux Unit
-			file_basename = "Aux_Sensor_Unit_Action_Log_"
+		file_basename = "Experiment_Unit_Action_Log_"
 
 		data_file_name = file_basename + str(formatted_date) + ".csv"
 
@@ -669,11 +653,6 @@ class ZeroGUnit():
 		self.TlmFileIo.closeFile()
 		self.BattFileIo.closeFile()
 		self.ActFileIo.closeFile()
-		
-		# Exit the Display
-		if (USE_LCD):
-			self.LH.stopLcdDisplay()
-		# OR Display an Error message
 		return
 
 
@@ -705,14 +684,11 @@ class ZeroGUnit():
 		# Initialize system
 		self.__transitionToInitMode()
 
-		# Start data recording
-		self.__startDataRecording()
-
 		# Then automatically transition into Standby mode
 		self.__transitionToStandbyMode()
 
-		# Telemetry is sampled by the background sampler thread at SAMPLE_RATE_HZ.
-		# This loop only handles the record switch, video rollover and the LCD,
+		# In Record mode, telemetry is sampled by the background sampler thread at SAMPLE_RATE_HZ.
+		# This loop only handles the record switch and video rollover,
 		# so slow work here (like starting the camera) no longer delays samples.
 		mode_period_sec = 1.0 / MODE_UPDATE_RATE_HZ
 		next_iteration_time = time.monotonic()
@@ -758,27 +734,6 @@ class ZeroGUnit():
 		else:
 			if (VERBOSE_MODE):
 				print(" ~ Current mode is: " + str(self.current_mode) + " and rec_sw_state is: " + str(rec_sw_state))
-			
-			if (USE_LCD):
-				self.__updateLcdDisplay()
-
-		return
-
-
-	def __updateLcdDisplay(self):
-		if (VERBOSE_MODE):
-			print(" ~ Updating LCD Display ...")
-
-		current_time = self.__getFormattedRtcTime(":", False)
-		
-		if (0):
-			batt_volts = self.__getBatteryTelemetry()
-			batt_percent = 100
-		else:
-			batt_volts = 5.0
-			batt_percent = 100
-
-		self.LH.updateLcdDisplay(current_time, self.current_date, self.current_mode, batt_volts, batt_percent)
 
 		return
 
