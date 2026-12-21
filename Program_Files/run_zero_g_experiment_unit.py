@@ -49,7 +49,9 @@ ADC_ADDRESS = 0x48
 ADC_GAIN = 2
 # Battery voltage is read on ADC channel A0. Library v2 names it ADS.P0; v3 removed that name, but the value is 0 in both.
 BATTERY_ADC_PIN = getattr(ADS, "P0", 0)
-BATTERY_VOLTAGE_SCALE = 1.0 # Multiplier from ADC volts to battery volts (set to the voltage divider ratio, if one is used)
+# Battery voltage divider: Vout = BATTERY_DIVIDER_RATIO * Vin, where Vout is measured by the ADC.
+# With ADC_GAIN = 2 the ADC range is +/-2.048 V, so a 1/4 divider measures battery voltages up to about 8.19 V.
+BATTERY_DIVIDER_RATIO = 1.0 / 4.0
 
 RECORD_STATE_SW_VALUE = HIGH_VALUE
 STANDBY_STATE_SW_VALUE = LOW_VALUE
@@ -934,7 +936,8 @@ class ZeroGUnit():
 		if (VERBOSE_MODE):
 			print("   A0: " + str(adc_volts) + " V")
 		
-		return BATTERY_VOLTAGE_SCALE * adc_volts
+		# Undo the voltage divider to get the battery voltage
+		return adc_volts / BATTERY_DIVIDER_RATIO
 
 
 def handleStopSignal(signum, frame):
